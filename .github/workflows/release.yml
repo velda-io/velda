@@ -111,16 +111,6 @@ jobs:
         env:
           VERSION: ${{ env.VERSION }}
 
-      # File used to initialize agents. Only amd64 is needed.
-      - name: R2 Upload
-        uses: gemwalletcom/r2-upload@v1.0.0
-        with:
-          bucket: "velda-release"
-          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
-          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          endpoint: "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
-          file: "./bin/velda-${{ env.VERSION }}-linux-amd64"
-
       - name: Upload build artifacts
         if: steps.check-changes.outputs.skip_release != 'true'
         uses: actions/upload-artifact@v4
