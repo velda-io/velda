@@ -182,6 +182,7 @@ func (t *TaskTracker) PollTasks(ctx context.Context) error {
 				log.Printf("Failed to add session for task %v: %v", task.Id, err)
 				return nil
 			}
+			session.user = task.User
 			schedCtx := rbac.ContextWithUser(ctx, task.User)
 			if task.Task.Workload.TotalShards > 0 && task.Task.Workload.ShardScheduling == proto.Workload_SHARD_SCHEDULING_GANG {
 				parentTaskId := path.Dir(task.Id)

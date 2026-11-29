@@ -248,6 +248,7 @@ func (s *server) RequestSession(ctx context.Context, req *proto.SessionRequest) 
 	if err != nil && !errors.Is(err, AlreadyExistsError) {
 		return nil, err
 	}
+	session.user = rbac.UserFromContext(ctx)
 
 	resp, err := session.Schedule(ctx)
 	if err != nil {
