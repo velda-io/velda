@@ -123,6 +123,7 @@ func (a *Agent) Run(
 	reqChan := make(chan *proto.AgentUpdateRequest)
 	errChan := make(chan error, 1)
 	resChan := make(chan func(), 1)
+	resetSessionChan := make(chan SessionKey, 1)
 	var lastMessageTime time.Time
 	go func() {
 		for {
@@ -135,6 +136,7 @@ func (a *Agent) Run(
 			reqChan <- req
 		}
 	}()
+	// Run session acceptance in a separate goroutine to avoid blocking the scheduler loop
 	go func() {
 		for {
 			if f, ok := <-resChan; ok {
@@ -285,16 +287,20 @@ func (a *Agent) Run(
 			resChan <- func() {
 				var err error
 				response := &proto.AgentUpdateResponse{}
-				req.user, err = a.delegate.GrantAccessToAgent(reqData.ctx, a, req)
+				user, err := a.delegate.GrantAccessToAgent(reqData.ctx, a, req)
 				if err != nil {
 					log.Printf("Failed to grant access for session %s to agent %s: %v", req.Request.SessionId, a.id, err)
 					req.agentResponse <- AgentSessionResponse{
 						Error: err,
 					}
+					// Mark current agent as idle
+					resetSessionChan <- req.Key()
+					return
 				}
+				req.user = user
 				response.SessionRequest = req.Request
 				if err := stream.Send(response); err != nil {
-					log.Printf("Failed to send session request %s to agent %s", req.Request.SessionId, a.id)
+					log.Printf("Failed to send session request %s to agent %s: %v", req.Request.SessionId, a.id, err)
 					a.delegate.RevokeAccessToAgent(stream.Context(), a, req)
 					delete(a.mySessions, req.Key())
 					// If this error happens, the stream will likely be broken. Not registering back.
@@ -303,6 +309,11 @@ func (a *Agent) Run(
 					}
 				}
 			}
+		case key := <-resetSessionChan:
+			delete(a.mySessions, key)
+			a.receiving = true
+			a.scheduler.AddAgent(a)
+			poolManager.MarkIdle(a.id, a.slots-len(a.mySessions))
 		}
 	}
 
