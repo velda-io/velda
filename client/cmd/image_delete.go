@@ -55,8 +55,11 @@ Examples:
 			}
 		}
 
+		region, _ := cmd.Flags().GetString("region")
+
 		request := &proto.DeleteImageRequest{
 			ImageName: imageName,
+			Region:    region,
 		}
 
 		_, err = client.DeleteImage(cmd.Context(), request)
@@ -73,4 +76,5 @@ func init() {
 	imageCmd.AddCommand(deleteImageCmd)
 	flags := deleteImageCmd.Flags()
 	flags.BoolP("force", "f", false, "Skip confirmation prompt")
+	flags.String("region", "", "Region where the image is located")
 }

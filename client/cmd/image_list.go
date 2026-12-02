@@ -47,8 +47,11 @@ Examples:
 			prefix = args[0]
 		}
 
+		region, _ := cmd.Flags().GetString("region")
+
 		request := &proto.ListImagesRequest{
 			Prefix: prefix,
+			Region: region,
 		}
 
 		response, err := client.ListImages(cmd.Context(), request)
@@ -73,4 +76,5 @@ Examples:
 
 func init() {
 	imageCmd.AddCommand(listImagesCmd)
+	listImagesCmd.Flags().String("region", "", "Region to list images from")
 }

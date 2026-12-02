@@ -231,6 +231,7 @@ Authorization: Bearer <token>
 | `image_name` | string |  |
 | `instance_id` | int64 |  |
 | `snapshot_name` | string |  |
+| `region` | string |  |
 
 **Response** (200 OK)
 

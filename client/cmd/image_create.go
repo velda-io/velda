@@ -56,11 +56,13 @@ Examples:
 		}
 
 		snapshotName, _ := cmd.Flags().GetString("snapshot")
+		region, _ := cmd.Flags().GetString("region")
 
 		request := &proto.CreateImageRequest{
 			ImageName:    imageName,
 			InstanceId:   instanceId,
 			SnapshotName: snapshotName,
+			Region:       region,
 		}
 
 		cmd.Printf("Creating image '%s' from instance %d", imageName, instanceId)
@@ -84,4 +86,5 @@ func init() {
 	flags := createImageCmd.Flags()
 	flags.StringP("instance", "i", "", "Instance to create the image from")
 	flags.StringP("snapshot", "s", "", "Snapshot to create the image from")
+	flags.String("region", "", "Region where the image will be created")
 }

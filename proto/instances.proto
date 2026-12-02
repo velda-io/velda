@@ -111,7 +111,7 @@ message DeleteSnapshotRequest {
 
 message ListImagesRequest {
   string prefix = 1;
-  reserved 32 to 64;
+  string region = 32;
 }
 
 message ListImagesResponse {
@@ -122,10 +122,12 @@ message CreateImageRequest {
   string image_name = 1;
   int64 instance_id = 2;
   string snapshot_name = 3;
+  string region = 32;
 }
 
 message DeleteImageRequest {
   string image_name = 1;
+  string region = 32;
 }
 
 message UpdateInstanceRequest {
