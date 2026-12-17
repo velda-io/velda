@@ -23,7 +23,6 @@ title: Instance
 | `skip_docker_init_script` | bool | Optional: skip the post-install initialization script when  docker_image is set. |
 | `docker_auth_username` | string | Optional: registry username for private docker_image pulls.  Used only when docker_image is set. |
 | `docker_auth_password` | string | Optional: registry password for private docker_image pulls.  Used only when docker_image is set. |
-| `storage_quota_gb` | int32 | Optional: storage quota in GB. If not specified, uses default from config. |
 
 **Response** (200 OK)
 
