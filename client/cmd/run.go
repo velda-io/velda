@@ -457,7 +457,7 @@ func getWorkload(cmd *cobra.Command, args []string) (*proto.Workload, error) {
 	if clientlib.IsInSession() {
 		cwd, _ := cmd.Flags().GetString("directory")
 		if cwd == "" && clientlib.IsInSession() {
-			workingDir, err := os.Getwd()
+			workingDir, err := syscall.Getwd()
 			if err != nil {
 				return nil, fmt.Errorf("Error getting working directory: %v", err)
 			}
