@@ -101,6 +101,11 @@ func exportNFS(paths []string, host string, instanceId int64, sessionId string) 
 	out, err = cmd.CombinedOutput()
 	if err != nil {
 		log.Printf("Failed to export NFS %s for host %s: %s", paths, host, out)
+		cmd := runAsRootCommand("rm", file)
+		out, err2 := cmd.CombinedOutput()
+		if err2 != nil {
+			log.Printf("Failed to cleanup failed NFS export file for instance %d session %s: %s", instanceId, sessionId, out)
+		}
 		return fmt.Errorf("failed to export NFS: %w", err)
 	}
 	return nil
