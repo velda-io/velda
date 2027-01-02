@@ -130,17 +130,54 @@ func (s *SchedulerSet) PublishPoolAllocationStatus(pool string, status PoolAlloc
 	s.poolStatusBus.Publish(topic, status)
 }
 
+// CordonAgent takes the agent out of scheduling: no new session is assigned to
+// it once this returns. Sessions already assigned to the agent are not affected.
+// The agent stays cordoned when it reconnects, until UncordonAgent is called.
+func (s *SchedulerSet) CordonAgent(ctx context.Context, pool string, agentId string) error {
+	poolManager, err := s.lookupPoolManager(pool)
+	if err != nil {
+		return err
+	}
+	return poolManager.setCordoned(ctx, agentId, true)
+}
+
+// UncordonAgent makes a cordoned agent schedulable again. It is a no-op if the
+// agent is not cordoned.
+func (s *SchedulerSet) UncordonAgent(ctx context.Context, pool string, agentId string) error {
+	poolManager, err := s.lookupPoolManager(pool)
+	if err != nil {
+		return err
+	}
+	return poolManager.setCordoned(ctx, agentId, false)
+}
+
+// lookupPoolManager finds the manager of an existing pool, without creating one.
+func (s *SchedulerSet) lookupPoolManager(pool string) (*AutoScaledPool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.agents[pool]
+	if !ok || p.PoolManager == nil {
+		return nil, status.Errorf(codes.NotFound, "pool not found: %s", pool)
+	}
+	return p.PoolManager, nil
+}
+
 type Scheduler struct {
 	PoolManager *AutoScaledPool
 	agents      map[string]*Agent
 	sessions    treeset.Set
 	ctx         context.Context
 
-	addAgent    chan *Agent
-	removeAgent chan *Agent
+	// A single channel, so that an agent's removal and re-addition are applied in order.
+	agentOps chan agentOp
 	// sessions are stored as an abstract type so implementations can be replaced
 	addSession    chan SessionLike
 	removeSession chan SessionLike
+}
+
+type agentOp struct {
+	agent *Agent
+	add   bool
 }
 
 // SessionLike is the minimal interface a session must implement to be
@@ -175,8 +212,7 @@ func newScheduler(ctx context.Context) *Scheduler {
 		agents:        make(map[string]*Agent),
 		sessions:      *treeset.NewWith(sessionComparator),
 		ctx:           ctx,
-		addAgent:      make(chan *Agent, 1),
-		removeAgent:   make(chan *Agent, 1),
+		agentOps:      make(chan agentOp, 1),
 		addSession:    make(chan SessionLike, 1),
 		removeSession: make(chan SessionLike, 1),
 	}
@@ -222,9 +258,12 @@ func (p *Scheduler) Run() {
 			cancelled = nil
 		}
 		select {
-		case a := <-p.addAgent:
-			p.agents[a.id] = a
-		case a := <-p.removeAgent:
+		case op := <-p.agentOps:
+			a := op.agent
+			if op.add {
+				p.agents[a.id] = a
+				continue
+			}
 			if _, ok := p.agents[a.id]; !ok {
 				continue
 			}
@@ -245,11 +284,11 @@ func (p *Scheduler) Run() {
 }
 
 func (p *Scheduler) AddAgent(a *Agent) {
-	p.addAgent <- a
+	p.agentOps <- agentOp{agent: a, add: true}
 }
 
 func (p *Scheduler) RemoveAgent(a *Agent) {
-	p.removeAgent <- a
+	p.agentOps <- agentOp{agent: a}
 }
 
 func (p *Scheduler) AddSession(s SessionLike) {

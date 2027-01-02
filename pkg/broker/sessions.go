@@ -15,6 +15,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -265,10 +266,27 @@ func (s *Session) scheduleLoop(startingState schedulingState) {
 				s.agent = agent
 				if s.gang != nil {
 					s.agent.sessionReq <- SessionRequest{session: s, ctx: ctx, accept: true, holdResourceOnly: true}
+					// Wait for the agent to hold the slot.
+					var response AgentSessionResponse
+					select {
+					case response = <-s.agentResponse:
+					case <-serverCtx.Done():
+						response.Error = status.Error(codes.Unavailable, "session cancelled due to server shutdown, please retry.")
+					}
+					if errors.Is(response.Error, errAgentCordoned) {
+						s.agent = nil
+						scheduler.AddSession(s)
+						continue
+					}
+					if response.Error != nil {
+						s.schedulingErr = fmt.Errorf("Error from agent: %w", response.Error)
+						s.Complete(proto.SessionExecutionFinalState_SESSION_EXECUTION_FINAL_STATE_STARTUP_FAILURE)
+						return
+					}
 					c := ctx
 					s.status.Status = proto.ExecutionStatus_STATUS_WAITING_FOR_OTHER_SHARDS
 					s.gang.Notify(int(s.Request.Workload.ShardIndex), func() {
-						s.agent.sessionReq <- SessionRequest{session: s, ctx: c, accept: true}
+						s.agent.sessionReq <- SessionRequest{session: s, ctx: c, accept: true, reserved: true}
 					})
 					return
 				}
@@ -281,6 +299,13 @@ func (s *Session) scheduleLoop(startingState schedulingState) {
 				// Session was killed while waiting for agent response
 				// We need to wait for the response to properly clean up
 				response := <-s.agentResponse
+				if errors.Is(response.Error, errAgentCordoned) {
+					// Never started, and no longer queued in the scheduler.
+					s.schedulingErr = status.Error(codes.Canceled, "session cancelled by kill command")
+					pool.RequestCancelled()
+					s.Complete(proto.SessionExecutionFinalState_SESSION_EXECUTION_FINAL_STATE_CANCELLED)
+					return
+				}
 				if response.Error == nil && s.agent != nil {
 					// Agent has already started the session, need to kill it
 					// Use a short timeout context since the session is being cancelled
@@ -291,6 +316,13 @@ func (s *Session) scheduleLoop(startingState schedulingState) {
 				nextState = schedulingStateCancelling
 				s.schedulingErr = status.Error(codes.Canceled, "session cancelled by kill command")
 			case response := <-s.agentResponse:
+				if errors.Is(response.Error, errAgentCordoned) {
+					// Queue again for another agent.
+					s.agent = nil
+					scheduler.AddSession(s)
+					nextState = schedulingStateQueueing
+					break
+				}
 				if response.Error != nil {
 					// TODO: Retry scheduling?
 					s.schedulingErr = fmt.Errorf("Error from agent: %w", response.Error)
