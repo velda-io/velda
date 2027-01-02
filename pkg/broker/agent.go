@@ -36,11 +36,16 @@ type agentDelegate interface {
 
 var ErrorFailedToStartSession = errors.New("Failed to start session, check agent logs")
 
+// errAgentCordoned rejects an assignment, for the session to be scheduled again.
+var errAgentCordoned = errors.New("agent is cordoned")
+
 type SessionRequest struct {
 	session          *Session
 	ctx              context.Context
 	accept           bool
 	holdResourceOnly bool
+	// Starts a session already holding a slot, e.g. a gang shard. Not sent by the scheduler.
+	reserved bool
 }
 
 type AgentStatusResponse struct {
@@ -57,6 +62,8 @@ type AgentStatusRequest struct {
 	// Soft shutdown request: Stop the agent if nothing is running.
 	shutdown bool
 	target   string
+	// The cordon state changed: apply it, and close the channel once done.
+	cordonApplied chan struct{}
 }
 
 type Agent struct {
@@ -110,7 +117,7 @@ func newAgent(initialReq *proto.AgentUpdateRequest, peerInfo *peer.Peer, schedul
 		slots:         int(concurrency),
 		scheduler:     scheduler,
 		delegate:      delegate,
-		cancelConfirm: make(chan struct{}, 1),
+		cancelConfirm: make(chan struct{}, concurrency+1),
 		mySessions:    make(map[SessionKey]*Session),
 		statusChan:    make(chan AgentStatusRequest, 1),
 		killChan:      make(chan *proto.KillSessionAgentRequest, 1),
@@ -148,13 +155,12 @@ func (a *Agent) Run(
 	}()
 	defer close(resChan)
 
-	if len(a.mySessions) == 0 {
-		a.scheduler.AddAgent(a)
-		a.receiving = true
-	}
 	poolManager := a.scheduler.PoolManager
 	poolManager.NotifyAgentAvailable(a.id, len(a.mySessions) > 0, a.statusChan, a.slots-len(a.mySessions))
 	defer poolManager.MarkLost(a.id)
+	if len(a.mySessions) == 0 {
+		a.register()
+	}
 
 	var finalErr error
 	stop := func(err error) {
@@ -171,6 +177,33 @@ func (a *Agent) Run(
 	}
 	// Shut-down requested by autoscaler.
 	shutdownRequested := false
+	// RemoveAgent was sent to the scheduler, and is not confirmed yet.
+	removing := false
+	remove := func() {
+		if !removing {
+			removing = true
+			a.scheduler.RemoveAgent(a)
+		}
+	}
+	// applyCordon applies the cordon state kept by the pool. The scheduler may
+	// still hand out this agent before processing the removal, in which case the
+	// session is rejected.
+	applyCordon := func() {
+		if poolManager.IsCordoned(a.id) {
+			// A cordoned agent is kept, even if it was about to be shut down.
+			shutdownRequested = false
+			if a.receiving {
+				remove()
+			}
+			poolManager.MarkCordoned(a.id)
+			return
+		}
+		// If still receiving, the removal or the pending session will register it again.
+		if !a.receiving && len(a.mySessions) < a.slots {
+			a.register()
+		}
+		poolManager.MarkUncordoned(a.id, len(a.mySessions) > 0, a.slots-len(a.mySessions))
+	}
 
 	for !a.stopping || a.receiving {
 		select {
@@ -184,23 +217,37 @@ func (a *Agent) Run(
 			stop(nil)
 
 		case <-a.cancelConfirm:
+			// The scheduler no longer has the agent. This may arrive after an
+			// assignment, if the agent was added again while that was pending.
 			a.receiving = false
+			removing = false
 			if shutdownRequested {
 				poolManager.MarkDeleting(a.id)
 				continue
 			}
-			if !a.stopping {
-				panic("Unexpected cancel confirm")
+			// Register again, in case it was uncordoned while the removal was in flight.
+			if !a.stopping && len(a.mySessions) < a.slots {
+				a.register()
 			}
 		case req := <-a.statusChan:
+			if req.cordonApplied != nil {
+				if !a.stopping {
+					applyCordon()
+				}
+				close(req.cordonApplied)
+				continue
+			}
 			if req.shutdown {
-				if len(a.mySessions) > 0 {
+				if poolManager.IsCordoned(a.id) {
+					// Requested before the cordon took effect.
+					continue
+				} else if len(a.mySessions) > 0 {
 					// Cancel the shutdown as there are still sessions running.
 					poolManager.MarkBusy(a.id, a.slots-len(a.mySessions))
 				} else {
 					if a.receiving {
 						shutdownRequested = true
-						a.scheduler.RemoveAgent(a)
+						remove()
 					} else {
 						// Instruct the worker to be killed.
 						//  Will let the stream termination handler to complete.
@@ -241,7 +288,12 @@ func (a *Agent) Run(
 				}
 			}
 		case reqData := <-a.sessionReq:
-			a.receiving = false
+			// An assignment from the scheduler means it no longer has the agent.
+			// A reserved session doesn't come from it.
+			if !reqData.reserved {
+				a.receiving = false
+				removing = false
+			}
 			if a.stopping {
 				if reqData.accept {
 					req := reqData.session
@@ -250,6 +302,13 @@ func (a *Agent) Run(
 					}
 				}
 				continue
+			}
+			// An existing session, e.g. a gang shard holding its slot, is not a new assignment.
+			if reqData.accept && poolManager.IsCordoned(a.id) {
+				if _, ok := a.mySessions[reqData.session.Key()]; !ok {
+					reqData.session.agentResponse <- AgentSessionResponse{Error: errAgentCordoned}
+					continue
+				}
 			}
 			if shutdownRequested {
 				if reqData.accept {
@@ -263,17 +322,15 @@ func (a *Agent) Run(
 			}
 
 			if !reqData.accept {
-				a.receiving = true
-				a.scheduler.AddAgent(a)
+				a.register()
 				continue
 			}
 			req := reqData.session
 
 			_, isExistingSession := a.mySessions[req.Key()]
 			a.mySessions[req.Key()] = req
-			if a.slots > len(a.mySessions) {
-				a.receiving = true
-				a.scheduler.AddAgent(a)
+			if !reqData.reserved && a.slots > len(a.mySessions) {
+				a.register()
 			}
 
 			if !isExistingSession {
@@ -281,6 +338,7 @@ func (a *Agent) Run(
 			}
 			if reqData.holdResourceOnly {
 				log.Printf("Holding resources for session %s on agent %s", req, a.id)
+				req.agentResponse <- AgentSessionResponse{}
 				continue
 			}
 			log.Printf("Sending session %s to agent %s", req, a.id)
@@ -311,13 +369,21 @@ func (a *Agent) Run(
 			}
 		case key := <-resetSessionChan:
 			delete(a.mySessions, key)
-			a.receiving = true
-			a.scheduler.AddAgent(a)
-			poolManager.MarkIdle(a.id, a.slots-len(a.mySessions))
+			a.register()
+			a.scheduler.PoolManager.MarkIdle(a.id, a.slots-len(a.mySessions))
 		}
 	}
 
 	return finalErr
+}
+
+// register adds the agent to the scheduler to receive a session, unless cordoned.
+func (a *Agent) register() {
+	if a.scheduler.PoolManager.IsCordoned(a.id) {
+		return
+	}
+	a.receiving = true
+	a.scheduler.AddAgent(a)
 }
 
 func (a *Agent) RequestKill(ctx context.Context, instanceId int64, sessionId string, force bool) error {
@@ -369,9 +435,8 @@ func (a *Agent) handleSessionInitResponse(ctx context.Context, resp *proto.Sessi
 		}
 		session.Complete(proto.SessionExecutionFinalState_SESSION_EXECUTION_FINAL_STATE_STARTUP_FAILURE)
 		a.delegate.RevokeAccessToAgent(ctx, a, session)
-		a.scheduler.AddAgent(a)
+		a.register()
 		a.scheduler.PoolManager.MarkIdle(a.id, a.slots-len(a.mySessions))
-		a.receiving = true
 		return nil
 	} else {
 		conn := &proto.ExecutionStatus_SshConnection{
@@ -410,9 +475,8 @@ func (a *Agent) handleSessionCompletion(ctx context.Context, resp *proto.Session
 	if resp.Checkpointed {
 		delete(a.mySessions, sessionKey)
 		session.Checkpointed()
-		a.scheduler.AddAgent(a)
+		a.register()
 		a.scheduler.PoolManager.MarkIdle(a.id, 1)
-		a.receiving = true
 	} else {
 		delete(a.mySessions, sessionKey)
 		// Remove session from the broker db.
@@ -423,9 +487,8 @@ func (a *Agent) handleSessionCompletion(ctx context.Context, resp *proto.Session
 			}
 		}
 		session.Complete(proto.SessionExecutionFinalState_SESSION_EXECUTION_FINAL_STATE_COMPLETE)
-		a.scheduler.AddAgent(a)
+		a.register()
 		a.scheduler.PoolManager.MarkIdle(a.id, a.slots-len(a.mySessions))
-		a.receiving = true
 	}
 	return nil
 }

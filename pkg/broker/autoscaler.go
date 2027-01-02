@@ -58,6 +58,9 @@ const (
 	// Worker in the backend list, but was not connected with the scheduler and no previous interactions.
 	// It may reconnect later. We treat it as a running worker until reconnected or timeout.
 	WorkerStatusUnknown
+	// Connected worker taken out of scheduling by the operator. Like a running
+	// worker, it takes no new session and is not deleted as an idle worker.
+	WorkerStatusCordoned
 	// This is not used.
 	WorkerStatusMax
 	// Workers being deleted do not have a record in AutoScalePool.
@@ -85,6 +88,8 @@ func (s WorkerStatusCode) String() string {
 		return "Disconnected"
 	case WorkerStatusNeedsRestart:
 		return "NeedsRestart"
+	case WorkerStatusCordoned:
+		return "Cordoned"
 	default:
 		return fmt.Sprintf("UnknownStatus(%d)", s)
 	}
@@ -150,6 +155,7 @@ State machine of worker:
 
 const defaultSyncInterval = 1 * time.Minute
 const defaultScaleUpErrorRetryDelay = 1 * time.Minute
+const cordonTimeout = 10 * time.Second
 
 type PoolAllocationStatus struct {
 	LastAllocationError   error
@@ -201,6 +207,10 @@ type AutoScaledPool struct {
 	workerStatus map[string]WorkerStatusCode
 	workerDetail map[string]*workerDetail
 
+	// Names of the cordoned workers. A worker stays cordoned when it reconnects,
+	// e.g. after the agent restarts, until it's removed from the pool.
+	cordoned map[string]bool
+
 	killIdleTimer           *time.Timer
 	scaleUpRetryTimer       *time.Timer
 	killingIdle             bool
@@ -244,6 +254,7 @@ func NewAutoScaledPool(name string, config AutoScaledPoolConfig) *AutoScaledPool
 		workerStatus:    make(map[string]WorkerStatusCode),
 		workerDetail:    make(map[string]*workerDetail),
 		syncNow:         make(chan struct{}, 1),
+		cordoned:        make(map[string]bool),
 	}
 	for i := 0; i < int(WorkerStatusMax); i++ {
 		pool.workersByStatus[WorkerStatusCode(i)] = make(map[string]int32)
@@ -418,7 +429,10 @@ func (p *AutoScaledPool) MarkBusy(workerName string, remainingSlot int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pendingSessions--
-	p.setWorkerStatusLocked(workerName, WorkerStatusRunning, remainingSlot)
+	// A session assigned before the cordon doesn't lift it.
+	if p.workerStatus[workerName] != WorkerStatusCordoned {
+		p.setWorkerStatusLocked(workerName, WorkerStatusRunning, remainingSlot)
+	}
 	p.maintainIdleWorkers()
 	return nil
 }
@@ -426,6 +440,9 @@ func (p *AutoScaledPool) MarkBusy(workerName string, remainingSlot int) error {
 func (p *AutoScaledPool) MarkIdle(workerName string, remainingSlot int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.workerStatus[workerName] == WorkerStatusCordoned {
+		return nil
+	}
 	oldStatus := p.setWorkerStatusLocked(workerName, WorkerStatusIdle, remainingSlot)
 	log.Printf("Worker %s marked idle, was %v", workerName, oldStatus)
 	if oldStatus == WorkerStatusRunning {
@@ -475,7 +492,10 @@ func (p *AutoScaledPool) NotifyAgentAvailable(name string, busy bool, statusChan
 	defer p.mu.Unlock()
 	p.clearAllocationErrorLocked()
 	var oldStatus WorkerStatusCode
-	if busy {
+	if p.cordoned[name] {
+		availableSlot = 0
+		oldStatus = p.setWorkerStatusLocked(name, WorkerStatusCordoned, availableSlot)
+	} else if busy {
 		oldStatus = p.setWorkerStatusLocked(name, WorkerStatusRunning, availableSlot)
 	} else {
 		oldStatus = p.setWorkerStatusLocked(name, WorkerStatusIdle, availableSlot)
@@ -503,6 +523,93 @@ func (p *AutoScaledPool) NotifyAgentAvailable(name string, busy bool, statusChan
 	p.maintainIdleWorkers()
 
 	return nil
+}
+
+// IsCordoned reports whether the worker is excluded from scheduling.
+func (p *AutoScaledPool) IsCordoned(workerName string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cordoned[workerName]
+}
+
+// MarkCordoned takes a worker out of scheduling, leaving it with no free slot.
+// It does nothing if the worker is no longer cordoned.
+func (p *AutoScaledPool) MarkCordoned(workerName string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.cordoned[workerName] {
+		return
+	}
+	p.setWorkerStatusLocked(workerName, WorkerStatusCordoned, 0)
+	// The lost capacity may need to be replaced.
+	p.maintainIdleWorkers()
+}
+
+// MarkUncordoned restores the capacity of a worker that was cordoned.
+// It does nothing if the worker is not in the cordoned status.
+func (p *AutoScaledPool) MarkUncordoned(workerName string, busy bool, availableSlot int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cordoned[workerName] || p.workerStatus[workerName] != WorkerStatusCordoned {
+		return
+	}
+	workerStatus := WorkerStatusIdle
+	if busy {
+		workerStatus = WorkerStatusRunning
+	}
+	p.setWorkerStatusLocked(workerName, workerStatus, availableSlot)
+	p.maintainIdleWorkers()
+}
+
+// setCordoned records the cordon state of a worker. If its agent is connected,
+// it also waits for the agent to apply it.
+func (p *AutoScaledPool) setCordoned(ctx context.Context, workerName string, cordoned bool) error {
+	statusChan, err := p.recordCordoned(workerName, cordoned)
+	if err != nil || statusChan == nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, cordonTimeout)
+	defer cancel()
+	// Sent without holding mu, as the agent needs it to make progress.
+	applied := make(chan struct{})
+	select {
+	case statusChan <- AgentStatusRequest{cordonApplied: applied}:
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	select {
+	case <-applied:
+		return nil
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// recordCordoned returns the channel of the agent to notify, if it's connected.
+func (p *AutoScaledPool) recordCordoned(workerName string, cordoned bool) (chan AgentStatusRequest, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	workerStatus, ok := p.workerStatus[workerName]
+	if !ok && (cordoned || !p.cordoned[workerName]) {
+		return nil, status.Errorf(codes.NotFound, "agent not found: %s", workerName)
+	}
+	if cordoned {
+		switch workerStatus {
+		case WorkerStatusPending, WorkerStatusNeedsRestart, WorkerStatusNotifyDeleting, WorkerStatusDeleting, WorkerStatusDisconnected:
+			return nil, status.Errorf(codes.FailedPrecondition, "agent %s cannot be cordoned while %v", workerName, workerStatus)
+		}
+		p.cordoned[workerName] = true
+		p.logPrintf("Worker %s cordoned, was %v", workerName, workerStatus)
+	} else {
+		delete(p.cordoned, workerName)
+		p.logPrintf("Worker %s uncordoned", workerName)
+	}
+	switch workerStatus {
+	case WorkerStatusRunning, WorkerStatusIdle, WorkerStatusCordoned:
+		return p.workerDetail[workerName].statusChan, nil
+	}
+	// Applied when the agent connects.
+	return nil, nil
 }
 
 func (p *AutoScaledPool) SupportsBatch() bool {
@@ -757,7 +864,7 @@ func (p *AutoScaledPool) InspectWorkers(f InspectFunc) {
 }
 
 func (p *AutoScaledPool) sizeLocked() int {
-	return len(p.idleWorkers) + len(p.runningWorkers) + len(p.pendingWorkers) + len(p.workersByStatus[WorkerStatusUnknown]) + p.pendingUnknownWorkers
+	return len(p.idleWorkers) + len(p.runningWorkers) + len(p.pendingWorkers) + len(p.workersByStatus[WorkerStatusCordoned]) + len(p.workersByStatus[WorkerStatusUnknown]) + p.pendingUnknownWorkers
 }
 
 func (p *AutoScaledPool) idleSizeLocked() int {
@@ -810,6 +917,8 @@ func (p *AutoScaledPool) removeWorkerLocked(name string) WorkerStatusCode {
 	delete(p.workerStatus, name)
 	delete(p.workerDetail, name)
 	delete(p.lastKnownTime, name)
+	// A new worker reusing the name starts uncordoned.
+	delete(p.cordoned, name)
 	return currentStatus
 }
 
